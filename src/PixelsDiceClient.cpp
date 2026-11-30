@@ -5,6 +5,7 @@
 
 #include "PixelsDiceClient.h"
 #include "SmartDiceResult.h"
+#include "SmartDiceRolls.h"
 // #include "Config.h"   // no longer needed — click moved to tray app
 #include "Logger.h"
 
@@ -27,11 +28,12 @@ extern std::mutex g_dialogueRollMutex;
 extern SmartDiceResult g_smartDiceResult;
 // extern Config g_config;   // no longer needed — click moved to tray app
 
-static constexpr const wchar_t* kPipeName = L"\\\\.\\pipe\\PixelsDiceRoll";
+static constexpr const wchar_t* kPipeName = L"\\\\.\\pipe\\RealDiceRoll";
+static constexpr const wchar_t* kEventPipeName = L"\\\\.\\pipe\\RealDiceEvents";
 static constexpr int kMaxConnectAttempts = 5;
 static constexpr int kConnectRetryMs = 2000;
-static constexpr const wchar_t* kTrayExePath = L"./mods/PixelsDiceTray/PixelsTray.exe";
-static constexpr const wchar_t* kTrayProcessName = L"PixelsTray.exe";
+static constexpr const wchar_t* kTrayExePath = L"./mods/RealDiceCam/RealDiceCam.exe";
+static constexpr const wchar_t* kTrayProcessName = L"RealDiceCam.exe";
 
 // internal state
 static HANDLE g_pipe = INVALID_HANDLE_VALUE;
@@ -78,6 +80,20 @@ static int jsonIntValue(const std::string& json, const std::string& key, int def
     catch (...) { return def; }
 }
 
+static bool jsonBoolValue(const std::string& json, const std::string& key, bool def = false)
+{
+    std::string needle = "\"" + key + "\"";
+    auto pos = json.find(needle);
+    if (pos == std::string::npos) return def;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return def;
+    pos++;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) pos++;
+    if (json.compare(pos, 4, "true") == 0) return true;
+    if (json.compare(pos, 5, "false") == 0) return false;
+    return def;
+}
+
 // check if a process is already running by name
 static bool isProcessRunning(const wchar_t* processName)
 {
@@ -118,7 +134,7 @@ static bool launchTray()
     si.wShowWindow = SW_HIDE;
 
     wchar_t cmdLine[64];
-    swprintf_s(cmdLine, L"PixelsTray.exe --spawner-pid=%lu", GetCurrentProcessId());
+    swprintf_s(cmdLine, L"RealDiceCam.exe --spawner-pid=%lu", GetCurrentProcessId());
 
     PROCESS_INFORMATION pi = {};
     BOOL ok = CreateProcessW(
@@ -133,7 +149,7 @@ static bool launchTray()
         return false;
     }
 
-    _LOG("[PipeClient] PixelsTray launched (PID %lu)", pi.dwProcessId);
+    _LOG("[PipeClient] RealDiceCam launched (PID %lu)", pi.dwProcessId);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     return true;
@@ -165,7 +181,7 @@ static bool connectPipe()
         {
             if (isProcessRunning(kTrayProcessName))
             {
-                _LOG("[PipeClient] PixelsTray is running but pipe not ready yet, waiting...");
+                _LOG("[PipeClient] RealDiceCam is running but pipe not ready yet, waiting...");
             }
             else
             {
@@ -236,8 +252,13 @@ static bool sendAndReceive(const std::string& request, std::string& response)
 }
 
 // roll request / ready command
-static bool requestRoll(const char* mode, uint32_t generation, SmartDiceResult& outResult)
+// outElectronic is set when the player chose the game's own (electronic) roll
+// in RealDiceCam: no dice values, but the roll button still has to be pressed.
+static bool requestRoll(const char* mode, uint32_t generation, SmartDiceResult& outResult,
+    bool& outElectronic)
 {
+    outElectronic = false;
+
     char json[256];
     snprintf(json, sizeof(json),
         "{\"mode\": \"%s\", \"generation\": %u}", mode, generation);
@@ -263,7 +284,16 @@ static bool requestRoll(const char* mode, uint32_t generation, SmartDiceResult& 
         return true;
     }
 
-    outResult.die1 = static_cast<uint32_t>(jsonIntValue(response, "die1"));
+    if (jsonBoolValue(response, "electronic"))
+    {
+        _LOG("[PipeClient] Player chose the electronic roll");
+        outResult.ready = false;
+        outResult.generation = static_cast<uint32_t>(jsonIntValue(response, "generation"));
+        outElectronic = true;
+        return true;
+    }
+
+    outResult.die1 =static_cast<uint32_t>(jsonIntValue(response, "die1"));
     outResult.die2 = static_cast<uint32_t>(jsonIntValue(response, "die2"));
     outResult.generation = static_cast<uint32_t>(jsonIntValue(response, "generation"));
     outResult.ready = true;
@@ -1007,6 +1037,11 @@ static BOOL CALLBACK FindBG3Enum(HWND hwnd, LPARAM lParam)
     GetClassNameA(hwnd, cls, sizeof(cls));
     if (strcmp(cls, "SDL_app") != 0) return TRUE;
 
+    // Steam and other programs own SDL_app windows too: only take the game's own
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+
     RECT rc{};
     GetClientRect(hwnd, &rc);
     LONG area = (rc.right - rc.left) * (rc.bottom - rc.top);
@@ -1025,7 +1060,10 @@ static HWND findBG3Window()
     FindBG3Ctx ctx{ nullptr, 0 };
     EnumWindows(FindBG3Enum, reinterpret_cast<LPARAM>(&ctx));
     if (ctx.best) return ctx.best;
-    return FindWindowA(nullptr, "Baldur's Gate 3");
+    HWND byTitle = FindWindowA(nullptr, "Baldur's Gate 3");
+    DWORD pid = 0;
+    if (byTitle) GetWindowThreadProcessId(byTitle, &pid);
+    return pid == GetCurrentProcessId() ? byTitle : nullptr;
 }
 
 // background listener thread
@@ -1058,35 +1096,66 @@ static void pipeListenerThread()
             g_rollRequestPending = false;
         }
 
-        // send the roll request to the tray app and wait for the result
+        // send the roll request to RealDiceCam and wait for the result
         SmartDiceResult result{};
-        if (requestRoll(mode.c_str(), generation, result))
+        bool electronic = false;
+        if (requestRoll(mode.c_str(), generation, result, electronic))
         {
-            if (result.ready)
+            if (result.ready || electronic)
             {
-                // fill g_smartDiceResult so the next followup call can patch
-                {
-                    std::lock_guard<std::mutex> lock(g_dialogueRollMutex);
-                    g_smartDiceResult = result;
-                }
-                _LOG("[PipeClient] Roll result ready: gen=%u die1=%u die2=%u",
-                    result.generation, result.die1, result.die2);
+                bool proceed = true;
 
-                // trigger the dice roll: controller injection or tray-app click.
-                // g_smartDiceResult is already set above, so the hook is armed
-                // before either path causes the game to call ResolveDialogueRoll.
-                if (g_hasHidController.load(std::memory_order_relaxed))
+                if (result.generation != generation)
                 {
-                    _LOG("[PipeClient] Controller detected — using triangle injection");
-                    requestTrianglePress();
+                    _LOG("[PipeClient] Response generation %u does not match request %u, ignoring",
+                        result.generation, generation);
+                    proceed = false;
+                }
+                else if (result.ready)
+                {
+                    // fill g_smartDiceResult so the next followup call can patch.
+                    // Check and store under one lock so the session cannot move on in between.
+                    std::lock_guard<std::mutex> lock(g_dialogueRollMutex);
+                    if (SmartDiceRolls::IsAwaitingRollLocked(generation))
+                        g_smartDiceResult = result;
+                    else
+                        proceed = false;
+                }
+
+                if (!proceed)
+                {
+                    _LOG("[PipeClient] Stale response for gen=%u (roll already resolved or replaced), skipping",
+                        generation);
                 }
                 else
                 {
-                    _LOG("[PipeClient] No controller — asking tray app to click");
-                    requestClick(mode.c_str());
+                    if (result.ready)
+                        _LOG("[PipeClient] Roll result ready: gen=%u die1=%u die2=%u",
+                            result.generation, result.die1, result.die2);
+                    else
+                        _LOG("[PipeClient] Electronic roll: gen=%u, pressing roll button only", generation);
+
+                    // trigger the dice roll: controller injection or companion-app click.
+                    // For a real roll g_smartDiceResult is already set above, so the hook is
+                    // armed before either path causes the game to call ResolveDialogueRoll.
+                    if (!SmartDiceRolls::IsAwaitingRoll(generation))
+                    {
+                        _LOG("[PipeClient] Roll gen=%u no longer awaited, not pressing the roll button",
+                            generation);
+                    }
+                    else if (g_hasHidController.load(std::memory_order_relaxed))
+                    {
+                        _LOG("[PipeClient] Controller detected — using triangle injection");
+                        requestTrianglePress();
+                    }
+                    else
+                    {
+                        _LOG("[PipeClient] No controller — asking RealDiceCam to click");
+                        requestClick(mode.c_str());
+                    }
                 }
             }
-            // else: server returned an error (e.g. timeout) — pipe is fine, just skip
+            // else: server returned an error (e.g. timeout, cancelled) — pipe is fine, just skip
         }
         else
         {
@@ -1132,4 +1201,47 @@ void PixelsDiceClient::notifyTrayForRoll(const char* mode, uint32_t generation)
         g_rollRequestPending = true;
     }
     g_rollRequestCv.notify_one();
+}
+
+// One-shot write to the RealDiceCam event pipe. Runs on its own thread, never on
+// the game thread. If the companion is not listening, the event is simply dropped.
+static void sendEventLine(const std::string& line)
+{
+    // Original (unhooked) CreateFileW, so the pipe never goes through our HID hook layer.
+    auto openFn = CreateFileW_Original ? CreateFileW_Original : CreateFileW;
+    HANDLE pipe = openFn(kEventPipeName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE)
+    {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PIPE_BUSY)
+            _LOG("[EventPipe] RealDiceCam event pipe not available (error %lu), event skipped", err);
+        else
+            _LOG("[EventPipe] Failed to open event pipe (error %lu), event skipped", err);
+        return;
+    }
+
+    DWORD written = 0;
+    if (!WriteFile(pipe, line.data(), static_cast<DWORD>(line.size()), &written, nullptr))
+        _LOG("[EventPipe] WriteFile failed: %lu", GetLastError());
+    else
+        _LOG("[EventPipe] Sent: %.*s", static_cast<int>(line.size() - 1), line.c_str());
+
+    CloseHandle(pipe);
+}
+
+void PixelsDiceClient::notifyResolved(uint32_t generation, int32_t natural)
+{
+    char json[128];
+    snprintf(json, sizeof(json),
+        "{\"event\": \"resolved\", \"generation\": %u, \"natural\": %d}\n", generation, natural);
+    std::string line(json);
+
+    try
+    {
+        std::thread([line]() { sendEventLine(line); }).detach();
+    }
+    catch (...)
+    {
+        _LOG("[EventPipe] Failed to start event thread, event skipped");
+    }
 }

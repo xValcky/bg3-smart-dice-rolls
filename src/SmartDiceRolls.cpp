@@ -22,7 +22,8 @@
 #include <string>
 #include <windows.h>
 
-#define INI_LOCATION "./mods/smart-dice-rolls-mod.ini"
+#define INI_LOCATION "./mods/real-dice-cam-mod.ini"
+#define MOD_TITLE "Real Dice Cam Mod (based on Smart Dice Rolls by SkyExplosionist)"
 
 // Globals
 Config g_config;
@@ -85,6 +86,19 @@ static void ResetDialogueRollSession()
     // Keep mode, dc, modifier — Reroll_Hook needs them if the player
     // clicks "Roll Again" after a failed check. They are overwritten
     // when the next isDialoguePrompt fires.
+}
+
+bool SmartDiceRolls::IsAwaitingRollLocked(uint32_t generation)
+{
+    return g_dialogueRoll.active &&
+        g_dialogueRoll.waitingForResolution &&
+        generation == g_dialogueRoll.generation;
+}
+
+bool SmartDiceRolls::IsAwaitingRoll(uint32_t generation)
+{
+    std::lock_guard<std::mutex> lock(g_dialogueRollMutex);
+    return IsAwaitingRollLocked(generation);
 }
 
 
@@ -209,7 +223,9 @@ namespace SmartDiceRolls {
             g_smartDiceResult.die1 = 0;
             g_smartDiceResult.die2 = 0;
 
-            // Notify tray app â€” reuse the mode from the current session
+            // Notify RealDiceCam — reuse the mode from the current session.
+            // Let the companion bring its confirmation window to the front.
+            AllowSetForegroundWindow(ASFW_ANY);
             PixelsDiceClient::notifyTrayForRoll(RollModeName(g_dialogueRoll.mode), g_dialogueRoll.generation);
         }
 
@@ -366,7 +382,9 @@ namespace SmartDiceRolls {
         g_smartDiceResult.die1 = 0;
         g_smartDiceResult.die2 = 0;
 
-        // Notify tray app to start collecting rolls
+        // Notify RealDiceCam to start watching for a roll.
+        // Let the companion bring its confirmation window to the front.
+        AllowSetForegroundWindow(ASFW_ANY);
         PixelsDiceClient::notifyTrayForRoll(RollModeName(g_dialogueRoll.mode), g_dialogueRoll.generation);
         _LOG("Notify tray app for rolling! mode=%s gen=%u",
             RollModeName(g_dialogueRoll.mode), g_dialogueRoll.generation);
@@ -407,6 +425,12 @@ namespace SmartDiceRolls {
 
     // This is a dialogue follow up
 
+    // set when the game resolved the roll without a result from RealDiceCam
+    // (player pressed the roll button themselves, or chose the electronic roll)
+    bool resolvedByGame = false;
+    uint32_t resolvedGeneration = 0;
+    int32_t resolvedNatural = 0;
+
     // patch only if you have pending physical dice for the current dialogue session
     {
         std::lock_guard<std::mutex> lock(g_dialogueRollMutex);
@@ -419,8 +443,16 @@ namespace SmartDiceRolls {
         if (!session.active || !session.waitingForResolution)
             return;
 
-        if (!dice.ready || dice.generation != session.generation)
-            return;
+        if (!dice.ready || dice.generation != session.generation) {
+            // the game rolled on its own: close this session so a late
+            // answer from RealDiceCam is ignored, and tell it to stop waiting
+            // (notified below, outside the lock)
+            ResetDialogueRollSession();
+            resolvedByGame = true;
+            resolvedGeneration = session.generation;
+            resolvedNatural = rollState->keptNaturalRoll;
+        }
+        else {
 
         // TODO: we can make this a separate function
         uint32_t d1 = ClampD20(dice.die1);
@@ -474,6 +506,13 @@ namespace SmartDiceRolls {
         (int)rollState->modifier);
 
         ResetDialogueRollSession();
+        }
+    }
+
+    if (resolvedByGame) {
+        _LOG("[Dialogue roll] resolved by the game: gen=%u natural=%d dc=%u",
+            resolvedGeneration, resolvedNatural, (unsigned)rollState->difficultyClass);
+        PixelsDiceClient::notifyResolved(resolvedGeneration, resolvedNatural);
     }
 
 
@@ -565,9 +604,8 @@ _LOG("[ResolveRoll] ctx=%p state=%p uiFlag=%d rawMode=%u dc=%u mod=%d",
     }
 
     void Init() {
-        g_logger.Open("./mods/smart-dice-rolls.log");
-        _LOG(
-            "Baldur's Gate 3 Smart Dice Rolls Mod v1.1 by Thanos Petsas (SkyExplosionist)");
+        g_logger.Open("./mods/real-dice-cam.log");
+        _LOG("Baldur's Gate 3 " MOD_TITLE);
         g_bg3BaseAddr = GetModuleHandle(NULL);
         g_base = reinterpret_cast<uintptr_t>(g_bg3BaseAddr);
         _LOG("Module base: %p (g_base=%p)", g_bg3BaseAddr, (void*)g_base);
@@ -577,9 +615,9 @@ _LOG("[ResolveRoll] ctx=%p state=%p uiFlag=%d rawMode=%u dc=%u mod=%d",
         if (!InitAddresses() || !PopulateOffsets()) {
             MessageBoxA (
                 NULL,
-                "Smart Dice Rolls Mod is not compatible with this version of"
+                MOD_TITLE " is not compatible with this version of"
                 " Baldur's Gate 3.\nPlease visit the mod page for updates.",
-                "Smart Dice Rolls Mod",
+                MOD_TITLE,
                 MB_OK | MB_ICONEXCLAMATION
             );
             _LOG("FATAL: Incompatible version");
@@ -594,16 +632,16 @@ _LOG("[ResolveRoll] ctx=%p state=%p uiFlag=%d rawMode=%u dc=%u mod=%d",
         if (!ApplyHooks()) {
             MessageBoxA (
                 NULL,
-                "Smart Dice Rolls Mod is not compatible with this version of"
+                MOD_TITLE " is not compatible with this version of"
                 " Baldur's Gate 3.\nPlease visit the mod page for updates.",
-                "Smart Dice Rolls Mod",
+                MOD_TITLE,
                 MB_OK | MB_ICONEXCLAMATION
             );
             _LOG("FATAL: Incompatible version");
             return;
         }
 
-        // Start the pipe client thread to communicate with PixelsTray
+        // Start the pipe client thread to communicate with RealDiceCam
         PixelsDiceClient::start();
 
         _LOG("Ready.");

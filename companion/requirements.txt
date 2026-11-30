@@ -1,0 +1,10 @@
+opencv-python>=4.10
+numpy>=1.26
+PySide6>=6.7
+onnxruntime>=1.18
+# training only (python train.py)
+torch>=2.3
+onnx>=1.16
+onnxscript>=0.1
+# packaging
+pyinstaller>=6.6
