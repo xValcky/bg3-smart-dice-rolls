@@ -54,7 +54,7 @@ def main() -> int:
             for _ in range(8):
                 ds.add(v, fake_crop(v, rng))
         r = subprocess.run(
-            [sys.executable, str(ROOT / "train.py"), "--data", str(data), "--out", str(model), "--epochs", "12", "--views", "6"],
+            [sys.executable, str(ROOT / "train.py"), "--data", str(data), "--out", str(model), "--epochs", "30", "--views", "6"],
             cwd=ROOT,
         )
         if r.returncode != 0:

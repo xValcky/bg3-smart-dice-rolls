@@ -66,6 +66,12 @@ python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 ```
 
+With an NVIDIA GPU, install the CUDA build of torch in that venv and training runs on the GPU automatically (`train.py --device cpu` forces the CPU):
+
+```powershell
+.venv\Scripts\pip install --ignore-installed --no-deps torch --index-url https://download.pytorch.org/whl/cu130
+```
+
 Then set `[train] python` and `script` in `mods\RealDiceCam\config.ini` to that Python and `companion\train.py`. Without a model the app still works: you type the number yourself.
 
 If the dice button is not clicked with mouse & keyboard, adjust `click_norm_x` / `click_norm_y` in `mods\real-dice-cam-mod.ini` (fractions of the game window where the roll button is; defaults 0.50 / 0.43).
